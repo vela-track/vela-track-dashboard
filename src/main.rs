@@ -6,10 +6,16 @@ use axum::{
     },
     routing::get,
 };
-use futures::stream::Stream;
+use futures::stream::{self, Stream};
 use rumqttc::{AsyncClient, Event as MqttEvent, Incoming, MqttOptions, QoS, Transport};
-use serde::Serialize;
-use std::{collections::HashMap, convert::Infallible, env, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    env,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use zerocopy::{
@@ -34,16 +40,26 @@ struct VertexPayload {
     lon: f64,
 }
 
+#[derive(Clone, Serialize)]
+struct StatusPayload {
+    id: String,
+    online: bool,
+}
+
 enum IncomingEvent {
     Fix(FixPayload),
     Vertex(VertexPayload),
+    Status(StatusPayload),
 }
 
 #[derive(Clone)]
 enum SseMessage {
     Fix(String),
     Vertex(String),
+    Status(String),
 }
+
+type StatusStore = Arc<RwLock<HashMap<String, bool>>>;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, FromBytes, Immutable, KnownLayout)]
@@ -55,6 +71,37 @@ struct IncomingGpsFix {
     pub satellites: u8,
     pub true_course: F32,
     pub magnetic_course: F32,
+}
+
+#[derive(Deserialize)]
+struct StatusJson {
+    online: Option<bool>,
+    status: Option<String>,
+}
+
+/// Interpreta payloads de texto ou JSON para determinar se o barco está online
+fn parse_status_payload(payload: &[u8]) -> Option<bool> {
+    let text = std::str::from_utf8(payload).ok()?.trim();
+    match text.to_ascii_lowercase().as_str() {
+        "online" | "1" | "true" | "on" | "connected" => return Some(true),
+        "offline" | "0" | "false" | "off" | "disconnected" => return Some(false),
+        _ => {}
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<StatusJson>(text) {
+        if let Some(online) = parsed.online {
+            return Some(online);
+        }
+        if let Some(status) = parsed.status {
+            return match status.trim().to_ascii_lowercase().as_str() {
+                "online" | "1" | "true" | "on" | "connected" => Some(true),
+                "offline" | "0" | "false" | "off" | "disconnected" => Some(false),
+                _ => None,
+            };
+        }
+    }
+
+    None
 }
 
 /// Calcula a distância em metros entre duas coordenadas (Fórmula de Haversine)
@@ -72,11 +119,23 @@ fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     r * c
 }
 
+async fn subscribe_topics(client: &AsyncClient) {
+    let topics = ["frota/+/gps", "frota/+/status"];
+    for topic in topics {
+        if let Err(e) = client.subscribe(topic, QoS::AtMostOnce).await {
+            eprintln!("Falha ao assinar tópico {}: {:?}", topic, e);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let (tx, _rx) = broadcast::channel::<SseMessage>(256);
     let (event_tx, mut event_rx) = mpsc::channel::<IncomingEvent>(1024);
+    let status_store: StatusStore = Arc::new(RwLock::new(HashMap::new()));
+
     let tx_batcher = tx.clone();
+    let status_store_mqtt = status_store.clone();
 
     // Task 1: Leitura contínua do broker MQTT
     tokio::spawn(async move {
@@ -87,7 +146,6 @@ async fn main() {
             .expect("MQTT_PORT deve ser um número válido");
         let user = env::var("MQTT_USER").expect("Variável de ambiente MQTT_USER não definida");
         let pass = env::var("MQTT_PASS").expect("Variável de ambiente MQTT_PASS não definida");
-        let topic_filter = "frota/+/gps".to_string();
 
         let mut mqttoptions = MqttOptions::new("vela-dashboard", &host, port);
         mqttoptions.set_keep_alive(Duration::from_secs(60));
@@ -95,62 +153,86 @@ async fn main() {
         mqttoptions.set_transport(Transport::tls_with_default_config());
 
         let (client, mut eventloop) = AsyncClient::new(mqttoptions, 200);
-
-        if let Err(e) = client.subscribe(&topic_filter, QoS::AtMostOnce).await {
-            eprintln!("Falha inicial ao assinar tópico {}: {:?}", topic_filter, e);
-            return;
-        }
+        subscribe_topics(&client).await;
 
         let mut last_vertices: HashMap<String, (f64, f64)> = HashMap::new();
 
         loop {
             match eventloop.poll().await {
                 Ok(MqttEvent::Incoming(Incoming::Publish(p))) => {
-                    if let Ok(gps) = IncomingGpsFix::ref_from_bytes(&p.payload) {
-                        let lat = gps.lat.get();
-                        let lon = gps.lon.get();
+                    let mut parts = p.topic.rsplit('/');
+                    let msg_type = parts.next().unwrap_or("");
+                    let boat_id = parts.next().unwrap_or("unknown").to_string();
 
-                        if !lat.is_finite() || !lon.is_finite() {
-                            continue;
-                        }
+                    match msg_type {
+                        "gps" => {
+                            if let Ok(gps) = IncomingGpsFix::ref_from_bytes(&p.payload) {
+                                let lat = gps.lat.get();
+                                let lon = gps.lon.get();
 
-                        let boat_id = p.topic.rsplit('/').nth(1).unwrap_or("unknown").to_string();
+                                if !lat.is_finite() || !lon.is_finite() {
+                                    continue;
+                                }
 
-                        // 1. Envia Fix para o batcher
-                        let _ = event_tx.try_send(IncomingEvent::Fix(FixPayload {
-                            id: boat_id.clone(),
-                            lat,
-                            lon,
-                            speed_knots: gps.speed_knots.get(),
-                            satellites: gps.satellites,
-                            true_course: gps.true_course.get(),
-                        }));
+                                // 1. Envia Fix para o batcher
+                                let _ = event_tx.try_send(IncomingEvent::Fix(FixPayload {
+                                    id: boat_id.clone(),
+                                    lat,
+                                    lon,
+                                    speed_knots: gps.speed_knots.get(),
+                                    satellites: gps.satellites,
+                                    true_course: gps.true_course.get(),
+                                }));
 
-                        // 2. Verifica distância (> 3m) e envia Vertex para o batcher
-                        let should_emit_vertex = match last_vertices.get(&boat_id) {
-                            Some(&(prev_lat, prev_lon)) => {
-                                haversine_meters(prev_lat, prev_lon, lat, lon) > 3.0
+                                // 2. Verifica distância (> 3m) e envia Vertex para o batcher
+                                let should_emit_vertex = match last_vertices.get(&boat_id) {
+                                    Some(&(prev_lat, prev_lon)) => {
+                                        haversine_meters(prev_lat, prev_lon, lat, lon) > 3.0
+                                    }
+                                    None => true,
+                                };
+
+                                if should_emit_vertex {
+                                    last_vertices.insert(boat_id.clone(), (lat, lon));
+                                    let _ =
+                                        event_tx.try_send(IncomingEvent::Vertex(VertexPayload {
+                                            id: boat_id,
+                                            lat,
+                                            lon,
+                                        }));
+                                }
+                            } else {
+                                eprintln!("failed on parsing GPS data from tópico '{}'", p.topic);
                             }
-                            None => true,
-                        };
-
-                        if should_emit_vertex {
-                            last_vertices.insert(boat_id.clone(), (lat, lon));
-                            let _ = event_tx.try_send(IncomingEvent::Vertex(VertexPayload {
-                                id: boat_id,
-                                lat,
-                                lon,
-                            }));
                         }
-                    } else {
-                        eprintln!("failed on parsing GPS data from tópico '{}'", p.topic);
+                        "status" => {
+                            if let Some(online) = parse_status_payload(&p.payload) {
+                                if let Ok(mut store) = status_store_mqtt.write() {
+                                    store.insert(boat_id.clone(), online);
+                                }
+                                let _ = event_tx.try_send(IncomingEvent::Status(StatusPayload {
+                                    id: boat_id,
+                                    online,
+                                }));
+                            } else {
+                                eprintln!(
+                                    "Payload de status inválido no tópico '{}': {:?}",
+                                    p.topic,
+                                    String::from_utf8_lossy(&p.payload)
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Ok(MqttEvent::Incoming(Incoming::ConnAck(_))) => {
-                    let _ = client.subscribe(&topic_filter, QoS::AtMostOnce).await;
+                    subscribe_topics(&client).await;
                 }
                 Err(e) => {
-                    eprintln!("Erro na conexão MQTT: {:?}. Tentando reconectar em 2s...", e);
+                    eprintln!(
+                        "Erro na conexão MQTT: {:?}. Tentando reconectar em 2s...",
+                        e
+                    );
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
                 _ => {}
@@ -158,10 +240,11 @@ async fn main() {
         }
     });
 
-    // Task 2: Acumula "fix" e "vertex" e envia ambos em lote a cada 200ms
+    // Task 2: Acumula "fix", "vertex" e "status" e envia em lote a cada 200ms
     tokio::spawn(async move {
         let mut fix_batch: Vec<FixPayload> = Vec::with_capacity(100);
         let mut vertex_batch: Vec<VertexPayload> = Vec::with_capacity(100);
+        let mut status_batch: Vec<StatusPayload> = Vec::with_capacity(100);
         let mut ticker = tokio::time::interval(Duration::from_millis(200));
 
         loop {
@@ -170,6 +253,7 @@ async fn main() {
                     match ev {
                         IncomingEvent::Fix(fix) => fix_batch.push(fix),
                         IncomingEvent::Vertex(vertex) => vertex_batch.push(vertex),
+                        IncomingEvent::Status(status) => status_batch.push(status),
                     }
                 }
                 _ = ticker.tick() => {
@@ -186,6 +270,13 @@ async fn main() {
                         }
                         vertex_batch.clear();
                     }
+
+                    if !status_batch.is_empty() {
+                        if let Ok(json_array) = serde_json::to_string(&status_batch) {
+                            let _ = tx_batcher.send(SseMessage::Status(json_array));
+                        }
+                        status_batch.clear();
+                    }
                 }
             }
         }
@@ -194,14 +285,13 @@ async fn main() {
     let app = Router::new()
         .route("/", get(serve_html))
         .route("/events", get(sse_handler))
-        .layer(Extension(tx));
-
+        .layer(Extension(tx))
+        .layer(Extension(status_store));
     let port = env::var("PORT").unwrap_or_else(|_| "8080".into());
     let addr = format!("0.0.0.0:{}", port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .expect("Falha ao vincular porta TCP");
-
     axum::serve(listener, app).await.unwrap();
 }
 
@@ -211,14 +301,35 @@ async fn serve_html() -> Html<&'static str> {
 
 async fn sse_handler(
     Extension(tx): Extension<broadcast::Sender<SseMessage>>,
+    Extension(status_store): Extension<StatusStore>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = tx.subscribe();
-
-    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+    // Envia estado inicial de todos os barcos já conhecidos ao conectar
+    let initial_statuses: Vec<StatusPayload> = status_store
+        .read()
+        .map(|store| {
+            store
+                .iter()
+                .map(|(id, &online)| StatusPayload {
+                    id: id.clone(),
+                    online,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let initial_event = if !initial_statuses.is_empty() {
+        serde_json::to_string(&initial_statuses)
+            .ok()
+            .map(|json| Ok(Event::default().event("status").data(json)))
+    } else {
+        None
+    };
+    let initial_stream = stream::iter(initial_event);
+    let live_stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
         Ok(SseMessage::Fix(data)) => Some(Ok(Event::default().event("fix").data(data))),
         Ok(SseMessage::Vertex(data)) => Some(Ok(Event::default().event("vertex").data(data))),
+        Ok(SseMessage::Status(data)) => Some(Ok(Event::default().event("status").data(data))),
         Err(_) => None,
     });
-
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(initial_stream.chain(live_stream)).keep_alive(KeepAlive::default())
 }
