@@ -107,6 +107,15 @@
     .boat-marker {
       background: transparent;
       border: none;
+      transition: opacity 0.25s ease, filter 0.25s ease;
+    }
+    .boat-marker.offline {
+      opacity: 0.45;
+      filter: grayscale(100%);
+    }
+    .boat-marker.offline .boat-label {
+      color: #94a3b8;
+      border-color: #64748b !important;
     }
     .boat-wrapper {
       width: 32px;
@@ -139,7 +148,35 @@
       border: 1px solid #38bdf8;
     }
     .leaflet-popup-tip { background: #1e293b; }
-    .popup-title { font-weight: 700; color: #38bdf8; font-size: 14px; margin-bottom: 6px; border-bottom: 1px solid #334155; padding-bottom: 4px; }
+    .popup-title {
+      font-weight: 700;
+      color: #38bdf8;
+      font-size: 14px;
+      margin-bottom: 6px;
+      border-bottom: 1px solid #334155;
+      padding-bottom: 4px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .popup-badge {
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .popup-badge.online {
+      background: rgba(34, 197, 94, 0.2);
+      color: #4ade80;
+      border: 1px solid rgba(34, 197, 94, 0.4);
+    }
+    .popup-badge.offline {
+      background: rgba(148, 163, 184, 0.2);
+      color: #94a3b8;
+      border: 1px solid rgba(148, 163, 184, 0.4);
+    }
     .popup-grid { display: grid; grid-template-columns: auto auto; gap: 4px 12px; font-size: 12px; }
     .popup-key { color: #94a3b8; }
     .popup-val { font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
@@ -176,9 +213,8 @@
     // 1. Inicializa o mapa
     const map = L.map('map', {
       zoomControl: true
-    }).setView([-27.5820, -48.5520], 12);
+    }).setView([-27.5820, -48.5520], 11);
 
-    // Camada base OpenStreetMap
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
       attribution: '&copy; OpenStreetMap contributors | Vela Track'
@@ -193,6 +229,8 @@
     const boats = new Map();
     const boatColors = new Map();
     const boatTracks = new Map();
+    const boatStatuses = new Map(); // id -> boolean (true = online, false = offline)
+    const lastFixes = new Map();    // id -> último objeto fix recebido
     let tracksVisible = true;
 
     const statusDot = document.getElementById('status-dot');
@@ -202,7 +240,6 @@
     const toggleTracksBtn = document.getElementById('toggle-tracks-btn');
     const clearTracksBtn = document.getElementById('clear-tracks-btn');
 
-    // Gera e armazena uma cor única e vibrante para cada barco
     function getBoatColor(id) {
       if (!boatColors.has(id)) {
         const index = boatColors.size;
@@ -213,7 +250,52 @@
       return boatColors.get(id);
     }
 
-    // Enquadra todos os barcos na tela
+    function isBoatOnline(id) {
+      // Assume online caso ainda não tenha chegado mensagem no tópico /status
+      return boatStatuses.get(id) ?? true;
+    }
+
+    function updateActiveBoatCount() {
+      let active = 0;
+      for (const id of boats.keys()) {
+        if (isBoatOnline(id)) active++;
+      }
+      const total = boats.size;
+      boatCountEl.textContent = active === total ? `${active}` : `${active} / ${total}`;
+    }
+
+    function applyBoatVisualState(id) {
+      const online = isBoatOnline(id);
+      const marker = boats.get(id);
+
+      if (marker) {
+        const el = marker.getElement();
+        if (el) {
+          el.classList.toggle('offline', !online);
+        }
+        marker.setZIndexOffset(online ? 100 : -100);
+
+        const fix = lastFixes.get(id);
+        if (fix) {
+          const content = buildPopupContent(fix);
+          if (marker.isPopupOpen()) {
+            marker.setPopupContent(content);
+          } else if (marker.getPopup()) {
+            marker.getPopup().setContent(content);
+          }
+        }
+      }
+
+      const polyline = boatTracks.get(id);
+      if (polyline) {
+        polyline.setStyle({
+          color: online ? getBoatColor(id) : '#64748b',
+          opacity: online ? 0.85 : 0.35,
+          dashArray: online ? null : '6, 6'
+        });
+      }
+    }
+
     function fitFleetBounds() {
       if (boats.size === 0) return;
 
@@ -260,8 +342,9 @@
 
     function createBoatIcon(id, course) {
       const color = getBoatColor(id);
+      const offlineClass = isBoatOnline(id) ? '' : ' offline';
       return L.divIcon({
-        className: 'boat-marker',
+        className: `boat-marker${offlineClass}`,
         iconSize: L.point(32, 32),
         iconAnchor: L.point(16, 16),
         popupAnchor: L.point(0, -14),
@@ -279,9 +362,17 @@
 
     // Monta o conteúdo HTML do popup com os campos solicitados
     function buildPopupContent(fix) {
-      const color = getBoatColor(fix.id);
+      const online = isBoatOnline(fix.id);
+      const color = online ? getBoatColor(fix.id) : '#94a3b8';
+      const badge = online
+        ? '<span class="popup-badge online">Online</span>'
+        : '<span class="popup-badge offline">Offline</span>';
+
       return `
-        <div class="popup-title" style="color: ${color};">⛵ Veleiro ${fix.id}</div>
+        <div class="popup-title" style="color: ${color};">
+          <span>⛵ Veleiro ${fix.id}</span>
+          ${badge}
+        </div>
         <div class="popup-grid">
           <span class="popup-key">Velocidade:</span>
           <span class="popup-val">${fix.speed_knots.toFixed(1)} nós</span>
@@ -308,23 +399,24 @@
       statusText.textContent = 'Reconectando...';
     };
 
-    // 3. Escuta o evento customizado "fix" (lote enviado a cada 200ms)
+    // 3. Escuta o evento customizado "fix"
     evtSource.addEventListener('fix', (event) => {
       const fixes = JSON.parse(event.data);
 
       for (const fix of fixes) {
+        lastFixes.set(fix.id, fix);
         let marker = boats.get(fix.id);
 
         if (!marker) {
-          // Cria marcador na primeira vez que o veleiro transmite
           marker = L.marker([fix.lat, fix.lon], {
             icon: createBoatIcon(fix.id, fix.true_course)
           }).addTo(map);
 
           marker.bindPopup(buildPopupContent(fix));
           boats.set(fix.id, marker);
-          boatCountEl.textContent = boats.size;
-          fitBtn.disabled = false; // Habilita o botão assim que o 1º barco entrar
+          applyBoatVisualState(fix.id);
+          updateActiveBoatCount();
+          fitBtn.disabled = false;
         } else {
           // Atualiza posição no mapa
           marker.setLatLng([fix.lat, fix.lon]);
@@ -352,16 +444,18 @@
     evtSource.addEventListener('vertex', (event) => {
       const vertices = JSON.parse(event.data);
       for (const vertex of vertices) {
-        if (vertex.lat === 0 && vertex.lon === 0) return;
+        if (vertex.lat === 0 && vertex.lon === 0) continue;
 
         const latLng = [vertex.lat, vertex.lon];
         let polyline = boatTracks.get(vertex.id);
 
         if (!polyline) {
+          const online = isBoatOnline(vertex.id);
           polyline = L.polyline([latLng], {
-            color: getBoatColor(vertex.id),
+            color: online ? getBoatColor(vertex.id) : '#64748b',
             weight: 3,
-            opacity: 0.85,
+            opacity: online ? 0.85 : 0.35,
+            dashArray: online ? null : '6, 6',
             smoothFactor: 1.0
           });
           // Só adiciona ao mapa imediatamente se os rastros estiverem visíveis
@@ -375,6 +469,16 @@
           polyline.addLatLng(latLng);
         }
       }
+    });
+
+    // 5. Escuta o evento customizado "status" (online / offline)
+    evtSource.addEventListener('status', (event) => {
+      const statuses = JSON.parse(event.data);
+      for (const st of statuses) {
+        boatStatuses.set(st.id, Boolean(st.online));
+        applyBoatVisualState(st.id);
+      }
+      updateActiveBoatCount();
     });
   </script>
 </body>
