@@ -7,7 +7,7 @@ High-performance **Rust** microservice and real-time web interface for the **[Ve
 ## ⚡ Internal Architecture
 
 * **Backend (`Axum` + `Tokio` + `rumqttc`):**
-  * Maintains a **single persistent MQTTS connection** subscribed to `sensores/#`.
+  * Maintains a **single persistent MQTTS connection** subscribed to `frota/#`.
   * Buffers incoming messages (100 msg/s) in memory and broadcasts a JSON array every **200ms** (5 batches/s) via `tokio::sync::broadcast`.
   * Average memory footprint: **~15 MB RAM** (runs smoothly in a 256 MB Cloud Run container).
 * **Frontend (`HTML5` + `JavaScript`):**
@@ -52,5 +52,5 @@ High-performance **Rust** microservice and real-time web interface for the **[Ve
 The `Dockerfile` uses a multi-stage build with `rustls` (zero system OpenSSL dependencies), producing a final container image of **~15 MB**:
 
 ```bash
-docker build -t vela-track-dashboard:v1 .
+gcloud builds submit --tag "$REGION-docker.pkg.dev/$PROJECT_ID/vela-track-apps/vela-track-dashboard:0.1.1" --project=$PROJECT_ID
 ```
