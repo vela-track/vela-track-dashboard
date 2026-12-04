@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Vela Track — Rastreamento ao Vivo</title>
 
   <!-- Leaflet CSS -->
@@ -11,33 +11,83 @@
 
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body, html { height: 100%; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; }
+    body, html { height: 100%; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; overflow: hidden; }
     #map { height: 100%; width: 100%; z-index: 1; }
 
-    /* Painel flutuante superior */
+    /* Painel flutuante (Desktop) */
     .hud {
       position: absolute;
       top: 14px;
       right: 14px;
       z-index: 1000;
-      background: rgba(15, 23, 42, 0.9);
-      backdrop-filter: blur(6px);
+      background: rgba(15, 23, 42, 0.92);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
       color: #f8fafc;
       padding: 12px 16px;
       border-radius: 10px;
       border: 1px solid rgba(56, 189, 248, 0.3);
       box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
       min-width: 240px;
+      transition: all 0.2s ease;
     }
+
+    .hud-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
     .hud h1 {
       font-size: 15px;
       font-weight: 700;
       color: #38bdf8;
-      margin-bottom: 6px;
       display: flex;
       align-items: center;
       gap: 6px;
+      margin: 0;
     }
+
+    .hud-toggle-btn {
+      background: rgba(51, 65, 85, 0.7);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      color: #cbd5e1;
+      border-radius: 6px;
+      width: 26px;
+      height: 26px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .hud-body {
+      margin-top: 8px;
+    }
+
+    .hud.collapsed .hud-body {
+      display: none;
+    }
+
+    /* Indicador compacto exibido no título quando recolhido */
+    .compact-badge {
+      display: none;
+      font-size: 11px;
+      font-weight: 600;
+      color: #cbd5e1;
+      background: rgba(30, 41, 59, 0.9);
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      margin-left: auto;
+    }
+    .hud.collapsed .compact-badge {
+      display: inline-flex;
+      align-items: center;
+    }
+
     .hud-row {
       display: flex;
       justify-content: space-between;
@@ -52,15 +102,16 @@
       border-radius: 50%;
       background: #eab308;
       margin-right: 6px;
+      flex-shrink: 0;
     }
     .status-dot.connected { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
     .status-dot.error { background: #ef4444; }
 
-    /* Botão Enquadrar Flotilha */
+    /* Botões do HUD */
     .hud-btn {
       margin-top: 8px;
       width: 100%;
-      padding: 7px 10px;
+      padding: 8px 10px;
       background: #0284c7;
       color: #ffffff;
       border: none;
@@ -70,9 +121,7 @@
       cursor: pointer;
       transition: background 0.15s ease;
     }
-    .hud-btn:hover:not(:disabled) {
-      background: #0369a1;
-    }
+    .hud-btn:hover:not(:disabled) { background: #0369a1; }
     .hud-btn:disabled {
       background: #334155;
       color: #64748b;
@@ -86,21 +135,73 @@
     .hud-btn-group .hud-btn {
       margin-top: 0;
       flex: 1;
-      padding: 7px 6px;
+      padding: 8px 6px;
     }
-    .hud-btn.secondary {
-      background: #334155;
-      color: #e2e8f0;
-    }
-    .hud-btn.secondary:hover:not(:disabled) {
-      background: #475569;
-    }
-    .hud-btn.danger {
-      background: #991b1b;
-      color: #fecaca;
-    }
-    .hud-btn.danger:hover:not(:disabled) {
-      background: #b91c1c;
+    .hud-btn.secondary { background: #334155; color: #e2e8f0; }
+    .hud-btn.secondary:hover:not(:disabled) { background: #475569; }
+    .hud-btn.danger { background: #991b1b; color: #fecaca; }
+    .hud-btn.danger:hover:not(:disabled) { background: #b91c1c; }
+
+    /* =========================================================
+       ADAPTAÇÃO MOBILE (Telas menores que 600px)
+       ========================================================= */
+    @media (max-width: 600px) {
+      .hud {
+        top: auto;
+        bottom: 22px; /* Fica acima da atribuição do Leaflet */
+        left: 10px;
+        right: 10px;
+        min-width: unset;
+        padding: 10px 12px;
+        border-radius: 12px;
+      }
+
+      .hud h1 {
+        font-size: 14px;
+      }
+
+      /* Em modo recolhido no mobile, vira uma pílula super discreta */
+      .hud.collapsed {
+        padding: 8px 12px;
+      }
+
+      /* Em modo expandido no mobile, deixa as informações lado a lado para economizar altura */
+      .hud-info-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        background: rgba(30, 41, 59, 0.6);
+        padding: 6px 10px;
+        border-radius: 8px;
+        margin-bottom: 8px;
+      }
+      .hud-row {
+        margin-top: 0;
+        font-size: 12px;
+        align-items: center;
+      }
+
+      /* Todos os 3 botões na mesma linha no mobile */
+      .hud-actions {
+        display: grid;
+        grid-template-columns: 1.2fr 1.2fr 0.8fr;
+        gap: 6px;
+      }
+      .hud-actions .hud-btn {
+        margin-top: 0;
+        padding: 9px 4px;
+        font-size: 11px;
+        white-space: nowrap;
+      }
+      .hud-btn-group {
+        display: contents; /* Faz os filhos participarem do grid pai */
+      }
+
+      /* Empurra os botões de zoom (+/-) um pouco para não colidir */
+      .leaflet-top.leaflet-left {
+        top: 6px;
+        left: 6px;
+      }
     }
 
     /* Estilo do marcador SVG do veleiro */
@@ -185,20 +286,35 @@
 <body>
 
   <!-- HUD de Status -->
-  <div class="hud">
-    <h1>⛵ Vela Track</h1>
-    <div class="hud-row">
-      <span><span id="status-dot" class="status-dot"></span>Stream SSE</span>
-      <strong id="status-text">Conectando...</strong>
+  <div id="hud" class="hud">
+    <div class="hud-header">
+      <h1>⛵ Vela Track</h1>
+      <span class="compact-badge">
+        <span id="compact-dot" class="status-dot"></span>
+        <span id="compact-count">0</span>
+      </span>
+      <button id="hud-toggle-btn" class="hud-toggle-btn" title="Minimizar/Expandir">▾</button>
     </div>
-    <div class="hud-row">
-      <span>Veleiros ativos:</span>
-      <strong id="boat-count">0</strong>
-    </div>
-    <button id="fit-btn" class="hud-btn" disabled>🎯 Enquadrar Flotilha</button>
-    <div class="hud-btn-group">
-      <button id="toggle-tracks-btn" class="hud-btn secondary" disabled>👁️ Ocultar Rastros</button>
-      <button id="clear-tracks-btn" class="hud-btn danger" disabled>🗑️ Limpar</button>
+
+    <div class="hud-body">
+      <div class="hud-info-grid">
+        <div class="hud-row">
+          <span><span id="status-dot" class="status-dot"></span>Stream</span>
+          <strong id="status-text">Conectando...</strong>
+        </div>
+        <div class="hud-row">
+          <span>Ativos:</span>
+          <strong id="boat-count">0</strong>
+        </div>
+      </div>
+
+      <div class="hud-actions">
+        <button id="fit-btn" class="hud-btn" disabled>🎯 Enquadrar</button>
+        <div class="hud-btn-group">
+          <button id="toggle-tracks-btn" class="hud-btn secondary" disabled>👁️ Rastros</button>
+          <button id="clear-tracks-btn" class="hud-btn danger" disabled>🗑️ Limpar</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -217,7 +333,7 @@
 
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
-      attribution: '&copy; OpenStreetMap contributors | Vela Track'
+      attribution: '&copy; OpenStreetMap | Vela Track'
     }).addTo(map);
 
     // Camada náutica (OpenSeaMap)
@@ -229,16 +345,34 @@
     const boats = new Map();
     const boatColors = new Map();
     const boatTracks = new Map();
-    const boatStatuses = new Map(); // id -> boolean (true = online, false = offline)
-    const lastFixes = new Map();    // id -> último objeto fix recebido
+    const boatStatuses = new Map();
+    const lastFixes = new Map();
     let tracksVisible = true;
 
+    const hud = document.getElementById('hud');
+    const hudToggleBtn = document.getElementById('hud-toggle-btn');
     const statusDot = document.getElementById('status-dot');
+    const compactDot = document.getElementById('compact-dot');
     const statusText = document.getElementById('status-text');
     const boatCountEl = document.getElementById('boat-count');
+    const compactCountEl = document.getElementById('compact-count');
     const fitBtn = document.getElementById('fit-btn');
     const toggleTracksBtn = document.getElementById('toggle-tracks-btn');
     const clearTracksBtn = document.getElementById('clear-tracks-btn');
+
+    // Controle de Minimizar/Expandir HUD
+    function setHudCollapsed(collapsed) {
+      hud.classList.toggle('collapsed', collapsed);
+      hudToggleBtn.textContent = collapsed ? '▴' : '▾';
+    }
+
+    // Inicia minimizado automaticamente em celulares
+    if (window.innerWidth <= 600) {
+      setHudCollapsed(true);
+    }
+    hudToggleBtn.addEventListener('click', () => {
+      setHudCollapsed(!hud.classList.contains('collapsed'));
+    });
 
     function getBoatColor(id) {
       if (!boatColors.has(id)) {
@@ -261,7 +395,9 @@
         if (isBoatOnline(id)) active++;
       }
       const total = boats.size;
-      boatCountEl.textContent = active === total ? `${active}` : `${active} / ${total}`;
+      const countText = active === total ? `${active}` : `${active} / ${total}`;
+      boatCountEl.textContent = countText;
+      compactCountEl.textContent = `${countText} ⛵`;
     }
 
     function applyBoatVisualState(id) {
@@ -322,8 +458,7 @@
           polyline.remove();
         }
       }
-
-      toggleTracksBtn.textContent = tracksVisible ? '👁️ Ocultar Rastros' : '👁️ Mostrar Rastros';
+      toggleTracksBtn.textContent = tracksVisible ? '👁️ Rastros' : '🚫 Rastros';
     }
 
     // Remove os rastros do mapa e zera o histórico local de vértices
@@ -364,10 +499,7 @@
     function buildPopupContent(fix) {
       const online = isBoatOnline(fix.id);
       const color = online ? getBoatColor(fix.id) : '#94a3b8';
-      const badge = online
-        ? '<span class="popup-badge online">Online</span>'
-        : '<span class="popup-badge offline">Offline</span>';
-
+      const badge = online ? 'Online' : 'Offline';
       return `
         <div class="popup-title" style="color: ${color};">
           <span>⛵ Veleiro ${fix.id}</span>
@@ -386,20 +518,22 @@
       `;
     }
 
-    // 2. Conecta ao endpoint SSE do servidor Rust
+    // 2. Conecta ao endpoint SSE
     const evtSource = new EventSource('/events');
 
     evtSource.onopen = () => {
       statusDot.className = 'status-dot connected';
+      compactDot.className = 'status-dot connected';
       statusText.textContent = 'Ao vivo';
     };
 
     evtSource.onerror = () => {
       statusDot.className = 'status-dot error';
+      compactDot.className = 'status-dot error';
       statusText.textContent = 'Reconectando...';
     };
 
-    // 3. Escuta o evento customizado "fix"
+    // 3. Escuta o evento "fix"
     evtSource.addEventListener('fix', (event) => {
       const fixes = JSON.parse(event.data);
 
@@ -440,7 +574,7 @@
       }
     });
 
-    // 4. Escuta o evento customizado "vertex" (> 3m) e desenha o trajeto na cor do barco
+    // 4. Escuta o evento "vertex"
     evtSource.addEventListener('vertex', (event) => {
       const vertices = JSON.parse(event.data);
       for (const vertex of vertices) {
@@ -471,7 +605,7 @@
       }
     });
 
-    // 5. Escuta o evento customizado "status" (online / offline)
+    // 5. Escuta o evento "status"
     evtSource.addEventListener('status', (event) => {
       const statuses = JSON.parse(event.data);
       for (const st of statuses) {
