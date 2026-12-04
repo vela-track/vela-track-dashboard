@@ -1,0 +1,224 @@
+use axum::{
+    Extension, Router,
+    response::{
+        Html,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::get,
+};
+use futures::stream::Stream;
+use rumqttc::{AsyncClient, Event as MqttEvent, Incoming, MqttOptions, QoS, Transport};
+use serde::Serialize;
+use std::{collections::HashMap, convert::Infallible, env, time::Duration};
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout,
+    big_endian::{F32, F64},
+};
+
+#[derive(Clone, Serialize)]
+struct FixPayload {
+    id: String,
+    lat: f64,
+    lon: f64,
+    speed_knots: f32,
+    true_course: f32,
+    satellites: u8,
+}
+
+#[derive(Clone, Serialize)]
+struct VertexPayload {
+    id: String,
+    lat: f64,
+    lon: f64,
+}
+
+enum IncomingEvent {
+    Fix(FixPayload),
+    Vertex(VertexPayload),
+}
+
+#[derive(Clone)]
+enum SseMessage {
+    Fix(String),
+    Vertex(String),
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, FromBytes, Immutable, KnownLayout)]
+struct IncomingGpsFix {
+    pub lat: F64,
+    pub lon: F64,
+    pub speed_knots: F32,
+    pub hdop: F32,
+    pub satellites: u8,
+    pub true_course: F32,
+    pub magnetic_course: F32,
+}
+
+/// Calcula a distância em metros entre duas coordenadas (Fórmula de Haversine)
+fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r = 6_371_000.0; // Raio médio da Terra em metros
+    let d_lat = (lat2 - lat1).to_radians();
+    let d_lon = (lon2 - lon1).to_radians();
+    let lat1_rad = lat1.to_radians();
+    let lat2_rad = lat2.to_radians();
+
+    let a =
+        (d_lat / 2.0).sin().powi(2) + lat1_rad.cos() * lat2_rad.cos() * (d_lon / 2.0).sin().powi(2);
+    let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
+
+    r * c
+}
+
+#[tokio::main]
+async fn main() {
+    let (tx, _rx) = broadcast::channel::<SseMessage>(256);
+    let (event_tx, mut event_rx) = mpsc::channel::<IncomingEvent>(1024);
+    let tx_batcher = tx.clone();
+
+    // Task 1: Leitura contínua do broker MQTT
+    tokio::spawn(async move {
+        let host = env::var("MQTT_HOST").expect("Variável de ambiente MQTT_HOST não definida");
+        let port: u16 = env::var("MQTT_PORT")
+            .unwrap_or_else(|_| "8883".into())
+            .parse()
+            .expect("MQTT_PORT deve ser um número válido");
+        let user = env::var("MQTT_USER").expect("Variável de ambiente MQTT_USER não definida");
+        let pass = env::var("MQTT_PASS").expect("Variável de ambiente MQTT_PASS não definida");
+        let topic_filter = "frota/+/gps".to_string();
+
+        let mut mqttoptions = MqttOptions::new("vela-dashboard", &host, port);
+        mqttoptions.set_keep_alive(Duration::from_secs(60));
+        mqttoptions.set_credentials(&user, pass);
+        mqttoptions.set_transport(Transport::tls_with_default_config());
+
+        let (client, mut eventloop) = AsyncClient::new(mqttoptions, 200);
+
+        if let Err(e) = client.subscribe(&topic_filter, QoS::AtMostOnce).await {
+            eprintln!("Falha inicial ao assinar tópico {}: {:?}", topic_filter, e);
+            return;
+        }
+
+        let mut last_vertices: HashMap<String, (f64, f64)> = HashMap::new();
+
+        loop {
+            match eventloop.poll().await {
+                Ok(MqttEvent::Incoming(Incoming::Publish(p))) => {
+                    if let Ok(gps) = IncomingGpsFix::ref_from_bytes(&p.payload) {
+                        let lat = gps.lat.get();
+                        let lon = gps.lon.get();
+
+                        if !lat.is_finite() || !lon.is_finite() {
+                            continue;
+                        }
+
+                        let boat_id = p.topic.rsplit('/').nth(1).unwrap_or("unknown").to_string();
+
+                        // 1. Envia Fix para o batcher
+                        let _ = event_tx.try_send(IncomingEvent::Fix(FixPayload {
+                            id: boat_id.clone(),
+                            lat,
+                            lon,
+                            speed_knots: gps.speed_knots.get(),
+                            satellites: gps.satellites,
+                            true_course: gps.true_course.get(),
+                        }));
+
+                        // 2. Verifica distância (> 3m) e envia Vertex para o batcher
+                        let should_emit_vertex = match last_vertices.get(&boat_id) {
+                            Some(&(prev_lat, prev_lon)) => {
+                                haversine_meters(prev_lat, prev_lon, lat, lon) > 3.0
+                            }
+                            None => true,
+                        };
+
+                        if should_emit_vertex {
+                            last_vertices.insert(boat_id.clone(), (lat, lon));
+                            let _ = event_tx.try_send(IncomingEvent::Vertex(VertexPayload {
+                                id: boat_id,
+                                lat,
+                                lon,
+                            }));
+                        }
+                    } else {
+                        eprintln!("failed on parsing GPS data from tópico '{}'", p.topic);
+                    }
+                }
+                Ok(MqttEvent::Incoming(Incoming::ConnAck(_))) => {
+                    let _ = client.subscribe(&topic_filter, QoS::AtMostOnce).await;
+                }
+                Err(e) => {
+                    eprintln!("Erro na conexão MQTT: {:?}. Tentando reconectar em 2s...", e);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Task 2: Acumula "fix" e "vertex" e envia ambos em lote a cada 200ms
+    tokio::spawn(async move {
+        let mut fix_batch: Vec<FixPayload> = Vec::with_capacity(100);
+        let mut vertex_batch: Vec<VertexPayload> = Vec::with_capacity(100);
+        let mut ticker = tokio::time::interval(Duration::from_millis(200));
+
+        loop {
+            tokio::select! {
+                Some(ev) = event_rx.recv() => {
+                    match ev {
+                        IncomingEvent::Fix(fix) => fix_batch.push(fix),
+                        IncomingEvent::Vertex(vertex) => vertex_batch.push(vertex),
+                    }
+                }
+                _ = ticker.tick() => {
+                    if !fix_batch.is_empty() {
+                        if let Ok(json_array) = serde_json::to_string(&fix_batch) {
+                            let _ = tx_batcher.send(SseMessage::Fix(json_array));
+                        }
+                        fix_batch.clear();
+                    }
+
+                    if !vertex_batch.is_empty() {
+                        if let Ok(json_array) = serde_json::to_string(&vertex_batch) {
+                            let _ = tx_batcher.send(SseMessage::Vertex(json_array));
+                        }
+                        vertex_batch.clear();
+                    }
+                }
+            }
+        }
+    });
+
+    let app = Router::new()
+        .route("/", get(serve_html))
+        .route("/events", get(sse_handler))
+        .layer(Extension(tx));
+
+    let port = env::var("PORT").unwrap_or_else(|_| "8080".into());
+    let addr = format!("0.0.0.0:{}", port);
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .expect("Falha ao vincular porta TCP");
+
+    axum::serve(listener, app).await.unwrap();
+}
+
+async fn serve_html() -> Html<&'static str> {
+    Html(include_str!("../index.html"))
+}
+
+async fn sse_handler(
+    Extension(tx): Extension<broadcast::Sender<SseMessage>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = tx.subscribe();
+
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(SseMessage::Fix(data)) => Some(Ok(Event::default().event("fix").data(data))),
+        Ok(SseMessage::Vertex(data)) => Some(Ok(Event::default().event("vertex").data(data))),
+        Err(_) => None,
+    });
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
