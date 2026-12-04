@@ -79,7 +79,7 @@ struct StatusJson {
     status: Option<String>,
 }
 
-/// Interpreta payloads de texto ou JSON para determinar se o barco está online
+/// Interprets text or JSON payloads to determine if the boat is online.
 fn parse_status_payload(payload: &[u8]) -> Option<bool> {
     let text = std::str::from_utf8(payload).ok()?.trim();
     match text.to_ascii_lowercase().as_str() {
@@ -104,7 +104,7 @@ fn parse_status_payload(payload: &[u8]) -> Option<bool> {
     None
 }
 
-/// Calcula a distância em metros entre duas coordenadas (Fórmula de Haversine)
+/// Calculates the distance in metres between two coordinates (Haversine formula)
 fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let r = 6_371_000.0; // Raio médio da Terra em metros
     let d_lat = (lat2 - lat1).to_radians();
@@ -123,7 +123,7 @@ async fn subscribe_topics(client: &AsyncClient) {
     let topics = ["frota/+/gps", "frota/+/status"];
     for topic in topics {
         if let Err(e) = client.subscribe(topic, QoS::AtMostOnce).await {
-            eprintln!("Falha ao assinar tópico {}: {:?}", topic, e);
+            eprintln!("Failed to subscribe to topic {}: {:?}", topic, e);
         }
     }
 }
@@ -137,15 +137,15 @@ async fn main() {
     let tx_batcher = tx.clone();
     let status_store_mqtt = status_store.clone();
 
-    // Task 1: Leitura contínua do broker MQTT
+    // Task 1: Continuous reading from the MQTT broker
     tokio::spawn(async move {
-        let host = env::var("MQTT_HOST").expect("Variável de ambiente MQTT_HOST não definida");
+        let host = env::var("MQTT_HOST").expect("MQTT_HOST environment variable not defined");
         let port: u16 = env::var("MQTT_PORT")
             .unwrap_or_else(|_| "8883".into())
             .parse()
-            .expect("MQTT_PORT deve ser um número válido");
-        let user = env::var("MQTT_USER").expect("Variável de ambiente MQTT_USER não definida");
-        let pass = env::var("MQTT_PASS").expect("Variável de ambiente MQTT_PASS não definida");
+            .expect("MQTT_PORT must be a valid number");
+        let user = env::var("MQTT_USER").expect("MQTT_USER environment variable not defined");
+        let pass = env::var("MQTT_PASS").expect("MQTT_PASS environment variable not defined");
 
         let mut mqttoptions = MqttOptions::new("vela-dashboard", &host, port);
         mqttoptions.set_keep_alive(Duration::from_secs(60));
@@ -174,7 +174,7 @@ async fn main() {
                                     continue;
                                 }
 
-                                // 1. Envia Fix para o batcher
+                                // 1. Send Fix to the batcher
                                 let _ = event_tx.try_send(IncomingEvent::Fix(FixPayload {
                                     id: boat_id.clone(),
                                     lat,
@@ -184,7 +184,7 @@ async fn main() {
                                     true_course: gps.true_course.get(),
                                 }));
 
-                                // 2. Verifica distância (> 3m) e envia Vertex para o batcher
+                                // 2. Checks distance (> 3m) and sends Vertex to the batcher
                                 let should_emit_vertex = match last_vertices.get(&boat_id) {
                                     Some(&(prev_lat, prev_lon)) => {
                                         haversine_meters(prev_lat, prev_lon, lat, lon) > 3.0
@@ -216,7 +216,7 @@ async fn main() {
                                 }));
                             } else {
                                 eprintln!(
-                                    "Payload de status inválido no tópico '{}': {:?}",
+                                    "Invalid status payload in topic '{}': {:?}",
                                     p.topic,
                                     String::from_utf8_lossy(&p.payload)
                                 );
@@ -230,7 +230,7 @@ async fn main() {
                 }
                 Err(e) => {
                     eprintln!(
-                        "Erro na conexão MQTT: {:?}. Tentando reconectar em 2s...",
+                        "MQTT connection error: {:?} Attempting to reconnect in 2s...",
                         e
                     );
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -240,7 +240,7 @@ async fn main() {
         }
     });
 
-    // Task 2: Acumula "fix", "vertex" e "status" e envia em lote a cada 200ms
+    // Task 2: Accumulates "fix", "vertex", and "status" data, and sends it in a batch every 200ms.
     tokio::spawn(async move {
         let mut fix_batch: Vec<FixPayload> = Vec::with_capacity(100);
         let mut vertex_batch: Vec<VertexPayload> = Vec::with_capacity(100);
@@ -304,7 +304,8 @@ async fn sse_handler(
     Extension(status_store): Extension<StatusStore>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = tx.subscribe();
-    // Envia estado inicial de todos os barcos já conhecidos ao conectar
+
+    // Sends the initial state of all known boats upon connecting
     let initial_statuses: Vec<StatusPayload> = status_store
         .read()
         .map(|store| {
